@@ -9,6 +9,7 @@ const PORT = process.env.PORT || 10000;
 const rooms = new Map();
 const suits = ['♠', '♥', '♦', '♣'];
 const ranks = ['2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A'];
+const games = ['cards', 'blackjack', 'poker', 'lowcard', 'dice', 'coin'];
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -32,7 +33,6 @@ const server = http.createServer((req, res) => {
 
       res.end(data);
     });
-
     return;
   }
 
@@ -40,10 +40,7 @@ const server = http.createServer((req, res) => {
   res.end('No encontrado');
 });
 
-const wss = new WebSocket.Server({
-  noServer: true,
-  maxPayload: 16 * 1024
-});
+const wss = new WebSocket.Server({ noServer: true, maxPayload: 16 * 1024 });
 
 server.on('upgrade', (req, socket, head) => {
   let url;
@@ -74,16 +71,128 @@ function send(ws, data) {
   }
 }
 
+function shuffledDeck() {
+  const deck = [];
+
+  for (let value = 2; value <= 14; value++) {
+    for (const suit of suits) {
+      deck.push({ value, rank: ranks[value - 2], suit });
+    }
+  }
+
+  for (let i = deck.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [deck[i], deck[j]] = [deck[j], deck[i]];
+  }
+
+  return deck;
+}
+
+function pokerRank(cards) {
+  const values = cards.map(c => c.value).sort((a, b) => b - a);
+  const counts = new Map();
+
+  values.forEach(v => counts.set(v, (counts.get(v) || 0) + 1));
+
+  const groups = [...counts]
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => b.count - a.count || b.value - a.value);
+
+  const flush = cards.every(c => c.suit === cards[0].suit);
+  let straight = values.every((v, i) => i === 0 || values[i - 1] - v === 1);
+  let high = values[0];
+
+  if (values.join(',') === '14,5,4,3,2') {
+    straight = true;
+    high = 5;
+  }
+
+  let category = 0;
+  let tie = values;
+
+  if (straight && flush) {
+    category = 8;
+    tie = [high];
+  } else if (groups[0].count === 4) {
+    category = 7;
+    tie = [groups[0].value, groups[1].value];
+  } else if (groups[0].count === 3 && groups[1].count === 2) {
+    category = 6;
+    tie = [groups[0].value, groups[1].value];
+  } else if (flush) {
+    category = 5;
+    tie = values;
+  } else if (straight) {
+    category = 4;
+    tie = [high];
+  } else if (groups[0].count === 3) {
+    category = 3;
+    tie = [
+      groups[0].value,
+      ...groups.slice(1).map(g => g.value).sort((a, b) => b - a)
+    ];
+  } else if (groups[0].count === 2 && groups[1].count === 2) {
+    category = 2;
+    tie = [
+      Math.max(groups[0].value, groups[1].value),
+      Math.min(groups[0].value, groups[1].value),
+      groups[2].value
+    ];
+  } else if (groups[0].count === 2) {
+    category = 1;
+    tie = [
+      groups[0].value,
+      ...groups.slice(1).map(g => g.value).sort((a, b) => b - a)
+    ];
+  }
+
+  return { category, tie };
+}
+
+function compareArrays(a, b) {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const diff = (a[i] || 0) - (b[i] || 0);
+    if (diff) return diff;
+  }
+  return 0;
+}
+
+function compareDraws(gameType, a, b) {
+  if (gameType === 'poker') {
+    if (a.poker.category !== b.poker.category) {
+      return a.poker.category - b.poker.category;
+    }
+    return compareArrays(a.poker.tie, b.poker.tie);
+  }
+
+  if (gameType === 'lowcard') {
+    return b.value - a.value;
+  }
+
+  return a.value - b.value;
+}
+
 function snapshot(room) {
+  const players = [...room.players.values()];
+
   return {
     type: 'state',
-    players: [...room.players.values()].map(p => ({
+    players: players.map(p => ({
       id: p.id,
-      name: p.name
+      name: p.name,
+      money: p.money || 0
     })),
+    leaderboard: players
+      .map(p => ({
+        id: p.id,
+        name: p.name,
+        money: p.money || 0
+      }))
+      .sort((a, b) => b.money - a.money),
     hostId: room.hostId,
     phase: room.phase,
     round: room.round,
+    gameType: room.gameType,
     draws: room.draws,
     score: room.score,
     winner: room.winner
@@ -107,8 +216,31 @@ function finishRound(room) {
     return;
   }
 
-  const max = Math.max(...players.map(p => room.draws[p.id].value));
-  const winners = players.filter(p => room.draws[p.id].value === max);
+  let best = null;
+  let winners = [];
+
+  for (const p of players) {
+    const result = room.draws[p.id];
+
+    if (best === null) {
+      best = result;
+      winners = [p];
+      continue;
+    }
+
+    const comparison = compareDraws(room.gameType, result, best);
+
+    if (comparison > 0) {
+      best = result;
+      winners = [p];
+    } else if (comparison === 0) {
+      winners.push(p);
+    }
+  }
+
+  if (room.gameType === 'blackjack' && best && best.value < 0) {
+    winners = [];
+  }
 
   room.winner = winners.length === 1 ? winners[0].id : 'tie';
 
@@ -131,6 +263,8 @@ wss.on('connection', (ws, code, rawName) => {
       hostId: null,
       phase: 'waiting',
       round: 1,
+      gameType: 'cards',
+      deck: [],
       draws: {},
       score: {},
       winner: null
@@ -156,24 +290,17 @@ wss.on('connection', (ws, code, rawName) => {
     .trim()
     .slice(0, 18) || 'Jugador';
 
-  const player = { id, name, ws };
+  const player = { id, name, ws, money: 200 };
 
   room.players.set(id, player);
-  room.score[id] = room.score[id] || 0;
+  room.score[id] = 0;
 
-  if (!room.hostId) {
-    room.hostId = id;
-  }
+  if (!room.hostId) room.hostId = id;
 
   ws.id = id;
   ws.roomCode = code;
 
-  send(ws, {
-    type: 'welcome',
-    id,
-    hostId: room.hostId
-  });
-
+  send(ws, { type: 'welcome', id, hostId: room.hostId });
   broadcast(room);
 
   ws.on('message', raw => {
@@ -187,6 +314,28 @@ wss.on('connection', (ws, code, rawName) => {
 
     if (!msg || typeof msg.type !== 'string') return;
 
+    if (msg.type === 'money') {
+      const amount = Number(msg.amount);
+
+      if (Number.isFinite(amount) && amount >= 0) {
+        player.money = Math.min(amount, 1e15);
+        broadcast(room);
+      }
+
+      return;
+    }
+
+    if (
+      msg.type === 'chooseGame' &&
+      id === room.hostId &&
+      room.phase === 'waiting' &&
+      games.includes(msg.gameType)
+    ) {
+      room.gameType = msg.gameType;
+      broadcast(room);
+      return;
+    }
+
     if (
       msg.type === 'start' &&
       id === room.hostId &&
@@ -196,6 +345,7 @@ wss.on('connection', (ws, code, rawName) => {
       room.phase = 'playing';
       room.draws = {};
       room.winner = null;
+      room.deck = shuffledDeck();
       broadcast(room);
       return;
     }
@@ -205,15 +355,83 @@ wss.on('connection', (ws, code, rawName) => {
       room.phase === 'playing' &&
       !room.draws[id]
     ) {
-      const index = Math.floor(Math.random() * ranks.length);
-      const suit = suits[Math.floor(Math.random() * suits.length)];
+      let result;
 
-      room.draws[id] = {
-        rank: ranks[index],
-        suit,
-        value: index + 2
-      };
+      if (room.gameType === 'dice') {
+        const value = 1 + Math.floor(Math.random() * 6);
+        result = { display: '🎲 ' + value, value };
+      } else if (room.gameType === 'coin') {
+        const value = 1 + Math.floor(Math.random() * 2);
+        result = {
+          display: value === 2 ? 'CARA' : 'CRUZ',
+          value
+        };
+      } else {
+        const count =
+          room.gameType === 'poker' ? 5 :
+          room.gameType === 'blackjack' ? 2 : 1;
 
+        const cards = [];
+
+        for (let i = 0; i < count; i++) {
+          if (!room.deck.length) room.deck = shuffledDeck();
+          cards.push(room.deck.pop());
+        }
+
+        const display = cards
+          .map(c => `${c.rank}${c.suit}`)
+          .join(' · ');
+
+        if (room.gameType === 'poker') {
+          const poker = pokerRank(cards);
+          const names = [
+            'Carta alta', 'Pareja', 'Doble pareja', 'Trío',
+            'Escalera', 'Color', 'Full', 'Póker', 'Escalera de color'
+          ];
+
+          result = {
+            cards,
+            display,
+            value: poker.category,
+            poker,
+            detail: names[poker.category]
+          };
+        } else if (room.gameType === 'blackjack') {
+          let value = cards.reduce(
+            (sum, c) => sum + (
+              c.value === 14 ? 11 :
+              c.value > 10 ? 10 : c.value
+            ),
+            0
+          );
+
+          let aces = cards.filter(c => c.value === 14).length;
+
+          while (value > 21 && aces > 0) {
+            value -= 10;
+            aces--;
+          }
+
+          result = {
+            cards,
+            display,
+            value: value > 21 ? -1 : value,
+            detail: value > 21 ? 'Te pasaste' : `${value} puntos`
+          };
+        } else {
+          const c = cards[0];
+
+          result = {
+            cards,
+            display,
+            rank: c.rank,
+            suit: c.suit,
+            value: c.value
+          };
+        }
+      }
+
+      room.draws[id] = result;
       finishRound(room);
 
       if (room.phase === 'playing') {
@@ -232,6 +450,7 @@ wss.on('connection', (ws, code, rawName) => {
       room.draws = {};
       room.winner = null;
       room.phase = 'playing';
+      room.deck = shuffledDeck();
       broadcast(room);
     }
   });
