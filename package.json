@@ -1,0 +1,16 @@
+{
+  "name": "icod-anaza-kasino",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Icod-Añaza Centre Kasino con salas online y minijuegos",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
