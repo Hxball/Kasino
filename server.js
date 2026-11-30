@@ -33,6 +33,7 @@ const server = http.createServer((req, res) => {
 
       res.end(data);
     });
+
     return;
   }
 
@@ -40,7 +41,10 @@ const server = http.createServer((req, res) => {
   res.end('No encontrado');
 });
 
-const wss = new WebSocket.Server({ noServer: true, maxPayload: 16 * 1024 });
+const wss = new WebSocket.Server({
+  noServer: true,
+  maxPayload: 16 * 1024
+});
 
 server.on('upgrade', (req, socket, head) => {
   let url;
@@ -76,7 +80,11 @@ function shuffledDeck() {
 
   for (let value = 2; value <= 14; value++) {
     for (const suit of suits) {
-      deck.push({ value, rank: ranks[value - 2], suit });
+      deck.push({
+        value,
+        rank: ranks[value - 2],
+        suit
+      });
     }
   }
 
@@ -99,7 +107,11 @@ function pokerRank(cards) {
     .sort((a, b) => b.count - a.count || b.value - a.value);
 
   const flush = cards.every(c => c.suit === cards[0].suit);
-  let straight = values.every((v, i) => i === 0 || values[i - 1] - v === 1);
+
+  let straight = values.every((v, i) =>
+    i === 0 || values[i - 1] - v === 1
+  );
+
   let high = values[0];
 
   if (values.join(',') === '14,5,4,3,2') {
@@ -154,6 +166,7 @@ function compareArrays(a, b) {
     const diff = (a[i] || 0) - (b[i] || 0);
     if (diff) return diff;
   }
+
   return 0;
 }
 
@@ -162,48 +175,72 @@ function compareDraws(gameType, a, b) {
     if (a.poker.category !== b.poker.category) {
       return a.poker.category - b.poker.category;
     }
+
     return compareArrays(a.poker.tie, b.poker.tie);
   }
 
-  if (gameType === 'lowcard') {
-    return b.value - a.value;
-  }
+  if (gameType === 'lowcard') return b.value - a.value;
 
   return a.value - b.value;
 }
 
-function snapshot(room) {
+function snapshot(room, viewerId) {
   const players = [...room.players.values()];
+  const visibleDraws = {};
+
+  for (const [pid, result] of Object.entries(room.draws)) {
+    if (
+      room.gameType === 'poker' &&
+      room.phase === 'exchange' &&
+      pid !== viewerId
+    ) {
+      visibleDraws[pid] = {
+        display: '🂠 🂠 🂠 🂠 🂠',
+        detail: 'Cambiando cartas'
+      };
+    } else {
+      visibleDraws[pid] = result;
+    }
+  }
 
   return {
     type: 'state',
+
     players: players.map(p => ({
       id: p.id,
       name: p.name,
       money: p.money || 0
     })),
-    leaderboard: players
-      .map(p => ({
-        id: p.id,
-        name: p.name,
-        money: p.money || 0
-      }))
-      .sort((a, b) => b.money - a.money),
+
+    leaderboard: players.map(p => ({
+      id: p.id,
+      name: p.name,
+      money: p.money || 0
+    })).sort((a, b) => b.money - a.money),
+
     hostId: room.hostId,
     phase: room.phase,
     round: room.round,
     gameType: room.gameType,
-    draws: room.draws,
+    draws: visibleDraws,
+    exchanged: room.exchanged || {},
     score: room.score,
-    winner: room.winner
+    winner: room.winner,
+
+    statusText:
+      room.phase === 'exchange'
+        ? 'Todos pueden cambiar hasta tres cartas.'
+        : room.phase === 'reveal'
+          ? 'Ronda terminada.'
+          : room.phase === 'playing'
+            ? 'Esperando las jugadas.'
+            : 'Esperando al anfitrión.'
   };
 }
 
 function broadcast(room) {
-  const data = snapshot(room);
-
   for (const p of room.players.values()) {
-    send(p.ws, data);
+    send(p.ws, snapshot(room, p.id));
   }
 }
 
@@ -266,6 +303,7 @@ wss.on('connection', (ws, code, rawName) => {
       gameType: 'cards',
       deck: [],
       draws: {},
+      exchanged: {},
       score: {},
       winner: null
     };
@@ -290,7 +328,12 @@ wss.on('connection', (ws, code, rawName) => {
     .trim()
     .slice(0, 18) || 'Jugador';
 
-  const player = { id, name, ws, money: 200 };
+  const player = {
+    id,
+    name,
+    ws,
+    money: 250
+  };
 
   room.players.set(id, player);
   room.score[id] = 0;
@@ -300,7 +343,12 @@ wss.on('connection', (ws, code, rawName) => {
   ws.id = id;
   ws.roomCode = code;
 
-  send(ws, { type: 'welcome', id, hostId: room.hostId });
+  send(ws, {
+    type: 'welcome',
+    id,
+    hostId: room.hostId
+  });
+
   broadcast(room);
 
   ws.on('message', raw => {
@@ -344,6 +392,7 @@ wss.on('connection', (ws, code, rawName) => {
     ) {
       room.phase = 'playing';
       room.draws = {};
+      room.exchanged = {};
       room.winner = null;
       room.deck = shuffledDeck();
       broadcast(room);
@@ -368,8 +417,11 @@ wss.on('connection', (ws, code, rawName) => {
         };
       } else {
         const count =
-          room.gameType === 'poker' ? 5 :
-          room.gameType === 'blackjack' ? 2 : 1;
+          room.gameType === 'poker'
+            ? 5
+            : room.gameType === 'blackjack'
+              ? 2
+              : 1;
 
         const cards = [];
 
@@ -384,9 +436,11 @@ wss.on('connection', (ws, code, rawName) => {
 
         if (room.gameType === 'poker') {
           const poker = pokerRank(cards);
+
           const names = [
             'Carta alta', 'Pareja', 'Doble pareja', 'Trío',
-            'Escalera', 'Color', 'Full', 'Póker', 'Escalera de color'
+            'Escalera', 'Color', 'Full', 'Póker',
+            'Escalera de color'
           ];
 
           result = {
@@ -398,10 +452,8 @@ wss.on('connection', (ws, code, rawName) => {
           };
         } else if (room.gameType === 'blackjack') {
           let value = cards.reduce(
-            (sum, c) => sum + (
-              c.value === 14 ? 11 :
-              c.value > 10 ? 10 : c.value
-            ),
+            (sum, c) =>
+              sum + (c.value === 14 ? 11 : c.value > 10 ? 10 : c.value),
             0
           );
 
@@ -432,12 +484,70 @@ wss.on('connection', (ws, code, rawName) => {
       }
 
       room.draws[id] = result;
-      finishRound(room);
 
-      if (room.phase === 'playing') {
+      if (room.gameType === 'poker') {
+        if ([...room.players.keys()].every(pid => room.draws[pid])) {
+          room.phase = 'exchange';
+        }
+
         broadcast(room);
+      } else {
+        finishRound(room);
+
+        if (room.phase === 'playing') {
+          broadcast(room);
+        }
       }
 
+      return;
+    }
+
+    if (
+      msg.type === 'exchange' &&
+      room.gameType === 'poker' &&
+      room.phase === 'exchange' &&
+      room.draws[id] &&
+      !room.exchanged[id]
+    ) {
+      const indices = Array.isArray(msg.indices)
+        ? [...new Set(
+            msg.indices
+              .map(Number)
+              .filter(n => Number.isInteger(n) && n >= 0 && n < 5)
+          )].slice(0, 3)
+        : [];
+
+      const hand = room.draws[id].cards;
+
+      for (const index of indices) {
+        if (!room.deck.length) room.deck = shuffledDeck();
+        hand[index] = room.deck.pop();
+      }
+
+      const poker = pokerRank(hand);
+
+      const names = [
+        'Carta alta', 'Pareja', 'Doble pareja', 'Trío',
+        'Escalera', 'Color', 'Full', 'Póker',
+        'Escalera de color'
+      ];
+
+      room.draws[id] = {
+        cards: hand,
+        display: hand.map(c => `${c.rank}${c.suit}`).join(' · '),
+        value: poker.category,
+        poker,
+        detail: names[poker.category]
+      };
+
+      room.exchanged[id] = true;
+
+      if ([...room.players.keys()].every(pid => room.exchanged[pid])) {
+        room.phase = 'playing';
+        finishRound(room);
+      }
+
+      broadcast(room);
       return;
     }
 
@@ -448,6 +558,7 @@ wss.on('connection', (ws, code, rawName) => {
     ) {
       room.round += 1;
       room.draws = {};
+      room.exchanged = {};
       room.winner = null;
       room.phase = 'playing';
       room.deck = shuffledDeck();
@@ -469,7 +580,13 @@ wss.on('connection', (ws, code, rawName) => {
       return;
     }
 
-    if (room.phase === 'playing') {
+    if (room.phase === 'playing') finishRound(room);
+
+    if (
+      room.phase === 'exchange' &&
+      [...room.players.keys()].every(pid => room.exchanged[pid])
+    ) {
+      room.phase = 'playing';
       finishRound(room);
     }
 
