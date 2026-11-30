@@ -7,6 +7,121 @@ const WebSocket = require('ws');
 
 const PORT = process.env.PORT || 10000;
 const rooms = new Map();
+const DATA_DIR = process.env.KASINO_DATA_DIR || path.join(__dirname, 'data');
+const SEASON_FILE = path.join(DATA_DIR, 'seasons.json');
+const SEASON_MS = 30 * 24 * 60 * 60 * 1000;
+const SEASON_START = Date.UTC(2026, 0, 1);
+
+let seasonStore = { currentId: null, seasons: {}, pending: {} };
+
+function loadSeasonStore() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    if (fs.existsSync(SEASON_FILE)) {
+      seasonStore = JSON.parse(fs.readFileSync(SEASON_FILE, 'utf8'));
+    }
+  } catch (err) {
+    console.error('No se pudo cargar el archivo de temporadas:', err.message);
+  }
+}
+
+function saveSeasonStore() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmp = SEASON_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(seasonStore));
+    fs.renameSync(tmp, SEASON_FILE);
+  } catch (err) {
+    console.error('No se pudo guardar el archivo de temporadas:', err.message);
+  }
+}
+
+function seasonId(now = Date.now()) {
+  return Math.max(0, Math.floor((now - SEASON_START) / SEASON_MS));
+}
+
+function seasonInfo(id = seasonId()) {
+  const start = SEASON_START + id * SEASON_MS;
+  return {
+    id,
+    number: id + 1,
+    label: 'World Tour ' + (id + 1),
+    startsAt: start,
+    endsAt: start + SEASON_MS
+  };
+}
+
+function finalizeSeason(id) {
+  const data = seasonStore.seasons[String(id)];
+  if (!data || data.finalized) return;
+
+  const ranked = Object.entries(data.players || {})
+    .sort((a, b) => b[1].points - a[1].points)
+    .slice(0, 3);
+
+  const prizes = [100000, 50000, 25000];
+  const titles = ['Campeón', 'Élite', 'Élite'];
+
+  ranked.forEach(([key, p], i) => {
+    if (p.points > 0) {
+      seasonStore.pending[key] ||= [];
+      seasonStore.pending[key].push({
+        season: id,
+        amount: prizes[i],
+        title: titles[i]
+      });
+    }
+  });
+
+  data.finalized = true;
+  data.finalizedAt = Date.now();
+  saveSeasonStore();
+}
+
+function ensureSeason() {
+  const current = seasonId();
+
+  if (seasonStore.currentId === null) {
+    seasonStore.currentId = current;
+  }
+
+  if (current > seasonStore.currentId) {
+    for (let id = seasonStore.currentId; id < current; id++) {
+      finalizeSeason(id);
+    }
+    seasonStore.currentId = current;
+  }
+
+  seasonStore.seasons[String(current)] ||= {
+    players: {},
+    finalized: false
+  };
+
+  saveSeasonStore();
+  return current;
+}
+
+function recordSeasonPoints(player, points) {
+  if (!player || !player.accountKey) return;
+
+  const id = ensureSeason();
+  const data = seasonStore.seasons[String(id)];
+
+  const row = data.players[player.accountKey] ||= {
+    name: player.name,
+    points: 0
+  };
+
+  row.name = player.name;
+  row.points += points;
+  row.updatedAt = Date.now();
+
+  saveSeasonStore();
+}
+
+loadSeasonStore();
+ensureSeason();
+
 const suits = ['♠', '♥', '♦', '♣'];
 const ranks = ['2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A'];
 const games = ['cards', 'blackjack', 'poker', 'lowcard', 'dice', 'coin'];
@@ -14,15 +129,99 @@ const games = ['cards', 'blackjack', 'poker', 'lowcard', 'dice', 'coin'];
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
+  if (url.pathname === '/api/season' && req.method === 'GET') {
+    const id = ensureSeason();
+    const info = seasonInfo(id);
+    const key = String(url.searchParams.get('playerKey') || '').slice(0, 100);
+    const data = seasonStore.seasons[String(id)] || { players: {} };
+
+    const leaderboard = Object.entries(data.players || {})
+      .map(([playerKey, p]) => ({
+        playerKey,
+        name: p.name,
+        points: p.points
+      }))
+      .sort((a, b) => b.points - a.points || a.name.localeCompare(b.name))
+      .slice(0, 100);
+
+    const pending = seasonStore.pending[key] || [];
+
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store'
+    });
+
+    return res.end(JSON.stringify({
+      season: info,
+      leaderboard,
+      you: {
+        points: data.players?.[key]?.points || 0,
+        pendingReward: pending.reduce((n, x) => n + x.amount, 0),
+        pending
+      }
+    }));
+  }
+
+  if (url.pathname === '/api/season/claim' && req.method === 'POST') {
+    let body = '';
+
+    req.on('data', chunk => {
+      body += chunk;
+      if (body.length > 4096) req.destroy();
+    });
+
+    req.on('end', () => {
+      let input;
+      try {
+        input = JSON.parse(body || '{}');
+      } catch {
+        input = {};
+      }
+
+      const key = String(input.playerKey || '').slice(0, 100);
+      const pending = seasonStore.pending[key] || [];
+
+      if (!key || !pending.length) {
+        res.writeHead(400, {
+          'Content-Type': 'application/json; charset=utf-8'
+        });
+        return res.end(JSON.stringify({
+          error: 'No tienes premios pendientes.'
+        }));
+      }
+
+      const reward = pending.shift();
+
+      if (!pending.length) {
+        delete seasonStore.pending[key];
+      }
+
+      saveSeasonStore();
+
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store'
+      });
+
+      res.end(JSON.stringify({ reward }));
+    });
+
+    return;
+  }
+
   if (url.pathname === '/health') {
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.writeHead(200, {
+      'Content-Type': 'text/plain; charset=utf-8'
+    });
     return res.end('ok');
   }
 
   if (url.pathname === '/' || url.pathname === '/index.html') {
     fs.readFile(path.join(__dirname, 'index.html'), (err, data) => {
       if (err) {
-        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.writeHead(500, {
+          'Content-Type': 'text/plain; charset=utf-8'
+        });
         return res.end('No se pudo cargar Kasino.');
       }
 
@@ -37,7 +236,9 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.writeHead(404, {
+    'Content-Type': 'text/plain; charset=utf-8'
+  });
   res.end('No encontrado');
 });
 
@@ -65,7 +266,13 @@ server.on('upgrade', (req, socket, head) => {
   }
 
   wss.handleUpgrade(req, socket, head, ws =>
-    wss.emit('connection', ws, code, url.searchParams.get('name') || 'Jugador')
+    wss.emit(
+      'connection',
+      ws,
+      code,
+      url.searchParams.get('name') || 'Jugador',
+      url.searchParams.get('playerKey') || ''
+    )
   );
 });
 
@@ -108,8 +315,8 @@ function pokerRank(cards) {
 
   const flush = cards.every(c => c.suit === cards[0].suit);
 
-  let straight = values.every((v, i) =>
-    i === 0 || values[i - 1] - v === 1
+  let straight = values.every(
+    (v, i) => i === 0 || values[i - 1] - v === 1
   );
 
   let high = values[0];
@@ -179,7 +386,9 @@ function compareDraws(gameType, a, b) {
     return compareArrays(a.poker.tie, b.poker.tie);
   }
 
-  if (gameType === 'lowcard') return b.value - a.value;
+  if (gameType === 'lowcard') {
+    return b.value - a.value;
+  }
 
   return a.value - b.value;
 }
@@ -189,11 +398,9 @@ function snapshot(room, viewerId) {
   const visibleDraws = {};
 
   for (const [pid, result] of Object.entries(room.draws)) {
-    if (
-      room.gameType === 'poker' &&
-      room.phase === 'exchange' &&
-      pid !== viewerId
-    ) {
+    if (room.gameType === 'poker' &&
+        room.phase === 'exchange' &&
+        pid !== viewerId) {
       visibleDraws[pid] = {
         display: '🂠 🂠 🂠 🂠 🂠',
         detail: 'Cambiando cartas'
@@ -205,19 +412,18 @@ function snapshot(room, viewerId) {
 
   return {
     type: 'state',
-
     players: players.map(p => ({
       id: p.id,
       name: p.name,
       money: p.money || 0
     })),
-
-    leaderboard: players.map(p => ({
-      id: p.id,
-      name: p.name,
-      money: p.money || 0
-    })).sort((a, b) => b.money - a.money),
-
+    leaderboard: players
+      .map(p => ({
+        id: p.id,
+        name: p.name,
+        money: p.money || 0
+      }))
+      .sort((a, b) => b.money - a.money),
     hostId: room.hostId,
     phase: room.phase,
     round: room.round,
@@ -226,15 +432,13 @@ function snapshot(room, viewerId) {
     exchanged: room.exchanged || {},
     score: room.score,
     winner: room.winner,
-
-    statusText:
-      room.phase === 'exchange'
-        ? 'Todos pueden cambiar hasta tres cartas.'
-        : room.phase === 'reveal'
-          ? 'Ronda terminada.'
-          : room.phase === 'playing'
-            ? 'Esperando las jugadas.'
-            : 'Esperando al anfitrión.'
+    statusText: room.phase === 'exchange'
+      ? 'Todos pueden cambiar hasta tres cartas.'
+      : room.phase === 'reveal'
+        ? 'Ronda terminada.'
+        : room.phase === 'playing'
+          ? 'Esperando las jugadas.'
+          : 'Esperando al anfitrión.'
   };
 }
 
@@ -284,13 +488,17 @@ function finishRound(room) {
   if (winners.length === 1) {
     room.score[winners[0].id] =
       (room.score[winners[0].id] || 0) + 1;
+
+    recordSeasonPoints(winners[0], 10);
+  } else if (winners.length > 1) {
+    winners.forEach(p => recordSeasonPoints(p, 3));
   }
 
   room.phase = 'reveal';
   broadcast(room);
 }
 
-wss.on('connection', (ws, code, rawName) => {
+wss.on('connection', (ws, code, rawName, rawAccountKey) => {
   let room = rooms.get(code);
 
   if (!room) {
@@ -328,17 +536,24 @@ wss.on('connection', (ws, code, rawName) => {
     .trim()
     .slice(0, 18) || 'Jugador';
 
+  const accountKey = String(rawAccountKey)
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 100);
+
   const player = {
     id,
     name,
     ws,
-    money: 250
+    money: 250,
+    accountKey
   };
 
   room.players.set(id, player);
   room.score[id] = 0;
 
-  if (!room.hostId) room.hostId = id;
+  if (!room.hostId) {
+    room.hostId = id;
+  }
 
   ws.id = id;
   ws.roomCode = code;
@@ -408,7 +623,10 @@ wss.on('connection', (ws, code, rawName) => {
 
       if (room.gameType === 'dice') {
         const value = 1 + Math.floor(Math.random() * 6);
-        result = { display: '🎲 ' + value, value };
+        result = {
+          display: '🎲 ' + value,
+          value
+        };
       } else if (room.gameType === 'coin') {
         const value = 1 + Math.floor(Math.random() * 2);
         result = {
@@ -417,16 +635,16 @@ wss.on('connection', (ws, code, rawName) => {
         };
       } else {
         const count =
-          room.gameType === 'poker'
-            ? 5
-            : room.gameType === 'blackjack'
-              ? 2
-              : 1;
+          room.gameType === 'poker' ? 5 :
+          room.gameType === 'blackjack' ? 2 : 1;
 
         const cards = [];
 
         for (let i = 0; i < count; i++) {
-          if (!room.deck.length) room.deck = shuffledDeck();
+          if (!room.deck.length) {
+            room.deck = shuffledDeck();
+          }
+
           cards.push(room.deck.pop());
         }
 
@@ -436,10 +654,15 @@ wss.on('connection', (ws, code, rawName) => {
 
         if (room.gameType === 'poker') {
           const poker = pokerRank(cards);
-
           const names = [
-            'Carta alta', 'Pareja', 'Doble pareja', 'Trío',
-            'Escalera', 'Color', 'Full', 'Póker',
+            'Carta alta',
+            'Pareja',
+            'Doble pareja',
+            'Trío',
+            'Escalera',
+            'Color',
+            'Full',
+            'Póker',
             'Escalera de color'
           ];
 
@@ -453,7 +676,11 @@ wss.on('connection', (ws, code, rawName) => {
         } else if (room.gameType === 'blackjack') {
           let value = cards.reduce(
             (sum, c) =>
-              sum + (c.value === 14 ? 11 : c.value > 10 ? 10 : c.value),
+              sum + (
+                c.value === 14 ? 11 :
+                c.value > 10 ? 10 :
+                c.value
+              ),
             0
           );
 
@@ -520,15 +747,23 @@ wss.on('connection', (ws, code, rawName) => {
       const hand = room.draws[id].cards;
 
       for (const index of indices) {
-        if (!room.deck.length) room.deck = shuffledDeck();
+        if (!room.deck.length) {
+          room.deck = shuffledDeck();
+        }
+
         hand[index] = room.deck.pop();
       }
 
       const poker = pokerRank(hand);
-
       const names = [
-        'Carta alta', 'Pareja', 'Doble pareja', 'Trío',
-        'Escalera', 'Color', 'Full', 'Póker',
+        'Carta alta',
+        'Pareja',
+        'Doble pareja',
+        'Trío',
+        'Escalera',
+        'Color',
+        'Full',
+        'Póker',
         'Escalera de color'
       ];
 
@@ -580,7 +815,9 @@ wss.on('connection', (ws, code, rawName) => {
       return;
     }
 
-    if (room.phase === 'playing') finishRound(room);
+    if (room.phase === 'playing') {
+      finishRound(room);
+    }
 
     if (
       room.phase === 'exchange' &&
